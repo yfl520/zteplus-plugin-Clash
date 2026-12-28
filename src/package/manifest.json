@@ -2,7 +2,7 @@
  "format":1,"id":"lanroute","name":"岚路 · 全屋分流","version":"0.3.4","revision":15,
  "author":"LanRoute","description":"支持 Clash 与 sing-box 节点导入，全屋 IPv4 TCP 分流（含 Telegram 官方 IPv4 网段），内置 MetaCubeX 社区规则，支持双栈节点、应用和设备策略。可单独开启带认证的局域网手动代理，默认关闭。",
  "icon":"assets/icon.svg","kind":"service","arch":"arm64","entry":"bin/run.sh","restart":"on_failure",
- "memory_mb":64,"cpu_affinity":"non_cpu0","privileged":false,
+ "memory_mb":96,"cpu_affinity":"non_cpu0","privileged":false,
  "network":{"lan_ports":["7890/tcp"],"dns_port":1157,"redirect_tcp_port":17943,"redirect_cidrs":["198.18.0.0/16","91.108.56.0/22","91.108.4.0/22","91.108.8.0/22","91.108.16.0/22","91.108.12.0/22","149.154.160.0/20","91.105.192.0/23","91.108.20.0/22","185.76.151.0/24"]},
  "web_ui":{"port":9187,"path":"/","mount":"menu","title":"岚路 · 全屋分流"},
  "mcp":{"expose_status":false}
