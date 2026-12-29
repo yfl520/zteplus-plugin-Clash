@@ -18,7 +18,7 @@ HOST = Path(os.environ.get("ZTEPLUS_SOURCE", ROOT.parent / "zteplus")).resolve()
 OUT = ROOT / "dist"
 PUBLIC = ROOT / "lanroute.pub"
 PAYLOAD = (
-    "manifest.json", "bin/run.sh", "assets/icon.svg", "assets/index.html",
+    "manifest.json", "assets/icon.svg", "assets/index.html",
     "assets/style.css", "assets/app.js",
 )
 
@@ -57,13 +57,7 @@ def build(tmp, key):
                          filters=[dict(id=lzma.FILTER_LZMA2, dict_size=2**21, preset=7)])
     if lzma.decompress(data) != binary:
         raise ValueError("XZ round trip failed")
-    # Pin the decompressed executable inside the signed launcher.
-    launcher = pkg / "bin/run.sh"
-    token = b"@ELF_SHA256@"
-    script = launcher.read_bytes()
-    if script.count(token) != 1:
-        raise ValueError("Missing ELF digest placeholder")
-    launcher.write_bytes(script.replace(token, hashlib.sha256(binary).hexdigest().encode("ascii")))
+    (pkg / "bin").mkdir(parents=True, exist_ok=True)
     (pkg / "bin/lanroute.xz").write_bytes(data)
     print("ELF bytes", len(binary), "compressed", len(data))
     run(exe, "lint", "-dir", pkg)

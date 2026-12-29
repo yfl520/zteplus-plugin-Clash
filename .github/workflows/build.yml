@@ -33,7 +33,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: MiohalationM/zteplus
-          ref: 374ea90080f820ccd57a701039c206c0da0a1baa
+          ref: 1b954f7dc1cd959f5f05a7fbe39159ceaed869c9
           path: zteplus
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -44,7 +44,6 @@ jobs:
             zteplus/src/zteplus/go.sum
       - name: Check code and test concurrency
         run: |
-          bash -n src/package/bin/run.sh
           node --check src/package/assets/app.js
           node --check tools/smoke.cjs
           unformatted=$(gofmt -l src)
@@ -95,7 +94,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: MiohalationM/zteplus
-          ref: 374ea90080f820ccd57a701039c206c0da0a1baa
+          ref: 1b954f7dc1cd959f5f05a7fbe39159ceaed869c9
           path: zteplus
           sparse-checkout: tools
           persist-credentials: false
