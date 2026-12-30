@@ -38,7 +38,7 @@ const child = spawn(exe, [], {
     const errors = [];
     page.on("pageerror", (e) => errors.push(String(e)));
     const origin = "http://127.0.0.1:9187";
-    await page.route("**/*", (r) => {
+    const localOnly = (r) => {
       const url = new URL(r.request().url());
       if (url.origin !== origin) {
         errors.push("external request blocked");
@@ -53,7 +53,8 @@ const child = spawn(exe, [], {
             path.basename(url.pathname),
         });
       return r.continue();
-    });
+    };
+    await page.route("**/*", localOnly);
     assert.equal(child.exitCode, null);
     await page.route(
       origin + "/metrics",
@@ -163,6 +164,7 @@ const child = spawn(exe, [], {
       const message = await page.textContent("#list .probeError");
       assert(message.includes(error));
       assert.equal(message.includes("证书设置"), hint);
+      assert.equal(await page.locator("#list .tiny.slow").count(), 1);
     }
     await click("[data-pin]");
     await page.setViewportSize({ width: 320, height: 812 });
@@ -375,7 +377,88 @@ const child = spawn(exe, [], {
     await click("#list article:first-child [data-star]");
     await page.check("#starsOnly");
     assert.equal(await page.locator("#list article").count(), 1);
+    await tab("home");
+    await page.route(origin + "/probe", r => r.fulfill({
+      json: { ConnectMillis: 18, Millis: 88, FirstMillis: 88 },
+    }), { times: 1 });
+    await click("#testCurrent");
+    assert.equal(await page.textContent("#latency"), "88 ms");
     await tab("strategy");
+    assert.equal(await page.isChecked("#unifiedDelay"), false);
+    await page.check("#unifiedDelay");
+    assert.equal(await page.isEnabled("#savePlan"), true);
+    await click("#resetPlan");
+    assert.equal(await page.isChecked("#unifiedDelay"), false);
+    assert.equal(await page.isEnabled("#savePlan"), false);
+    await page.check("#unifiedDelay");
+    await click("#savePlan");
+    await tab("home");
+    assert.equal(await page.textContent("#latency"), "尚未测试");
+    await page.reload();
+    await tab("strategy");
+    assert.equal(await page.isChecked("#unifiedDelay"), true);
+    await tab("nodes");
+    await page.route(origin + "/probe", r => r.fulfill({
+      json: { ConnectMillis: 41, Millis: 24, FirstMillis: 91, UnifiedMillis: 24 },
+    }), { times: 1 });
+    await click("#list .selected [data-test]");
+    assert.match(await page.textContent("#list .selected"), /首次 HTTPS 204 91 ms.*统一延迟 24 ms/);
+    await click("header [data-add]");
+    await click("[data-kind=yaml]");
+    await page.fill("#yaml", "proxies:\n  - {name: Draft, type: socks5, server: node.example.org, port: 1080}");
+    await click("#preview");
+    await page.route(origin + "/probe", r => r.fulfill({
+      json: { ConnectMillis: 41, Millis: 91, FirstMillis: 91, UnifiedFallback: 1 },
+    }), { times: 1 });
+    await click("#tryNode");
+    assert.match(await page.textContent("#trial"), /已回退至首次 HTTPS 204 91 ms/);
+    await click("#cancel");
+    await tab("nodes");
+    assert.equal(await page.locator("#list article").count(), 2);
+    const editor = await browser.newPage();
+    await editor.route("**/*", localOnly);
+    await editor.goto(origin + "/");
+    await editor.waitForSelector("main:not([hidden])");
+    const checkProbeChange = async (button, unified, inFlight = false) => {
+      let attempts = 0;
+      const intercept = async r => {
+        const serial = r.request().postDataJSON().Serial;
+        if (++attempts === 1) {
+          const saved = await editor.evaluate(async UnifiedDelay => {
+            const api = window.ZTEPlusSDK.api;
+            const { Serial, Plan } = await api("status");
+            await api("plan", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+              body: JSON.stringify({ Serial, Plan: { ...Plan, UnifiedDelay } }),
+            });
+            return (await api("status")).Serial;
+          }, unified);
+          assert.ok(serial > 0 && saved > serial);
+          if (inFlight) return r.fulfill({ status: 400, json: { error: "测试方式已更新，请重新测试" } });
+        }
+        return r.continue();
+      };
+      await page.route(origin + "/probe", intercept);
+      await click(button);
+      await page.unroute(origin + "/probe", intercept);
+      assert.equal(attempts, 1, "configuration changed during " + button);
+      assert.equal(await page.isChecked("#unifiedDelay"), unified);
+      assert.match(await page.textContent("#notice"), /更新|变更/);
+      assert.doesNotMatch(await page.textContent("#list"), /测试失败|测试中/);
+    };
+    await checkProbeChange("#batch", false);
+    await checkProbeChange("#batch", true, true);
+    await checkProbeChange("#list .selected [data-test]", true);
+    await editor.close();
+    await page.route(origin + "/probe", r => r.fulfill({
+      status: 400, json: { error: "连接节点 · 连接超时" },
+    }), { times: 2 });
+    await click("#batch");
+    assert.equal(await page.locator("#list .probeError").count(), 2);
+    console.log("Cross-tab probe cancellation and ordinary batch failures OK");
+    await tab("strategy");
+    await page.uncheck("#unifiedDelay");
     await page.selectOption("#group-media", { index: 2 });
     await page.selectOption("#group-ai", { index: 2 });
     await page.selectOption("#group-telegram", { index: 2 });
@@ -708,9 +791,15 @@ const child = spawn(exe, [], {
       });
     });
     await page.waitForSelector("#mode.green");
+    await page.route(origin + "/pool", async r => {
+      const response = await r.fetch();
+      const data = await response.json();
+      await r.fulfill({ json: { ...data, UnifiedDelay: true } });
+    }, { times: 1 });
     await click("#poolRankBtn");
     await page.waitForSelector("#poolRankPanel:not([hidden])");
     assert.equal(await page.locator("#poolRankList .poolRow").count(), 2);
+    assert.match(await page.textContent("#poolRankMeta"), /统一延迟（失败时使用首次耗时）/);
     await fit("multi-node pool ranking");
     await click("#poolRankClose");
     // Restore paused + manual mode + AllowInsecure=false before synthetic demo.
@@ -898,6 +987,8 @@ const child = spawn(exe, [], {
     await page.setViewportSize({ width: 1100, height: 760 });
     await page.reload();
     await page.waitForSelector("#mode.green");
+    for (const selector of ["#exit", "#autoResult"])
+      assert.match(await page.textContent(selector), /主 36 ms.*备 72 ms.*首次 HTTPS 204 总耗时/);
     await page.evaluate(() =>
       document
         .querySelector("header h1")

@@ -443,6 +443,11 @@
             www.gstatic.com。故障切换优先主节点，延迟优选在快 50 ms
             及以上时切换。仅影响默认出口的新连接。</small
           >
+          <label class="row between inset">
+            <span>统一延迟</span>
+            <input class="toggle" type="checkbox" id="unifiedDelay" aria-describedby="unifiedDelayHelp" />
+          </label>
+          <small id="unifiedDelayHelp">默认记录首次 HTTPS 204 总耗时。开启后，节点测试和自动检测优先使用同一连接上第二次请求的耗时。第二次请求未成功时使用首次耗时。</small>
           <div class="inset" id="autoResult" hidden></div>
           <label>应用手动代理出口<select id="manualExit"></select></label>
           <small>指定后，该入口的新连接固定用所选节点，不随默认出口切换。经代理更新订阅仍使用默认出口。</small>

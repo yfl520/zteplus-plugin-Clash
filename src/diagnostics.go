@@ -78,6 +78,9 @@ func (a *app) diagnose(ctx context.Context, enabled, manual bool, warning string
 			add("默认出口", "warn", sample.Exit)
 		} else {
 			ms = r["Millis"]
+			if first, ok := r["FirstMillis"]; ok {
+				ms = first
+			}
 			sample.Exit = "HTTPS 204"
 			sample.TotalMS, sample.ConnectMS, sample.IPVersion = ms, r["ConnectMillis"], r["IPVersion"]
 			add("默认出口", "ok", "通过所选出口访问 HTTPS 测试站点，返回 204")

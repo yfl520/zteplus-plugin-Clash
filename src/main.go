@@ -565,7 +565,7 @@ func (a *app) networkAction(ctx context.Context, path string, in request) (any, 
 	}
 	switch path {
 	case "/diagnose":
-		return a.diagnose(saved.probeContext(ctx, selected), saved.Policy.Enabled, saved.Manual.Enabled, warning, saved.lookup(selected), version, selected != (pick{}) && selected == saved.Plan.Backup), nil
+		return a.diagnose(saved.familyContext(ctx, selected), saved.Policy.Enabled, saved.Manual.Enabled, warning, saved.lookup(selected), version, selected != (pick{}) && selected == saved.Plan.Backup), nil
 	case "/preview":
 		return a.preview(ctx, in, saved, version)
 	default:
@@ -577,7 +577,17 @@ func (a *app) networkAction(ctx context.Context, path string, in request) (any, 
 			return nil, err
 		}
 		defer release()
-		return a.monitorProbe(context.WithValue(ctx, probeFamily{}, src.Options.Family), src.get(in.Policy.Choice))
+		result, err := a.monitorProbe(saved.Plan.probeContext(ctx, src.Options.Family), src.get(in.Policy.Choice))
+		if err != nil {
+			return nil, err
+		}
+		a.mu.Lock()
+		modeChanged := a.saved.Plan.UnifiedDelay != saved.Plan.UnifiedDelay
+		a.mu.Unlock()
+		if modeChanged {
+			return nil, errors.New("测试方式已更新，请重新测试")
+		}
+		return result, nil
 	}
 }
 

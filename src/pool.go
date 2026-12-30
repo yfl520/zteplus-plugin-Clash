@@ -453,6 +453,7 @@ type poolRankRow struct {
 
 type poolSnapshot struct {
 	Active           bool
+	UnifiedDelay     bool
 	Mode             string
 	State            string
 	Probing          bool
@@ -794,6 +795,7 @@ func (pr *poolRunner) snapshot(s settings) poolSnapshot {
 	})
 	return poolSnapshot{
 		Active:           true,
+		UnifiedDelay:     pr.eng.plan.UnifiedDelay,
 		Mode:             h.PoolMode,
 		State:            h.PoolState,
 		Probing:          h.Probing,
@@ -975,7 +977,7 @@ func (pr *poolRunner) crossCheckSite(ctx context.Context, cur pick, failed []pic
 			release()
 			continue
 		}
-		_, err = pr.app.crossProbe(curS.probeContext(ctx, p), n)
+		_, err = pr.app.crossProbe(curS.familyContext(ctx, p), n)
 		release()
 		if ctx.Err() != nil || pr.isStopped() || errors.Is(err, context.Canceled) {
 			out.canceled = true

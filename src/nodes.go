@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -33,7 +34,8 @@ func (a *app) probeCross(ctx context.Context, n node) (map[string]int64, error) 
 }
 func (a *app) probeTarget(ctx context.Context, n node, target, path string) (map[string]int64, error) {
 	d := a.dial
-	d.family, _ = ctx.Value(probeFamily{}).(string)
+	options, _ := ctx.Value(probeOptionsKey{}).(probeOptions)
+	d.family = options.family
 	var observed atomic.Int32
 	d.observed = &observed
 	p, e := makeProxy(n, d)
@@ -46,32 +48,80 @@ func (a *app) probeTarget(ctx context.Context, n node, target, path string) (map
 func probeAdapter(ctx context.Context, p C.ProxyAdapter, observed *atomic.Int32) (map[string]int64, error) {
 	return probeAdapterTarget(ctx, p, observed, "www.gstatic.com", "/generate_204")
 }
-func probeAdapterTarget(ctx context.Context, p C.ProxyAdapter, observed *atomic.Int32, target, path string) (map[string]int64, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+func probeAdapterTarget(ctx context.Context, p C.ProxyAdapter, observed *atomic.Int32, target, path string) (result map[string]int64, err error) {
+	options, _ := ctx.Value(probeOptionsKey{}).(probeOptions)
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	defer func() {
+		if cause := ctx.Err(); cause != nil {
+			result, err = nil, cause
+		} else if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			result, err = nil, context.DeadlineExceeded
+		}
+	}()
 	started := time.Now()
-	c, e := p.DialContext(ctx, &C.Metadata{Host: target, DstPort: 443, NetWork: C.TCP, Type: C.REDIR})
+	c, e := p.DialContext(probeCtx, &C.Metadata{Host: target, DstPort: 443, NetWork: C.TCP, Type: C.REDIR})
 	if e != nil {
 		return nil, fmt.Errorf("连接节点 · %w", transportError(e, "节点连接或认证失败，请检查节点参数与网络"))
 	}
 	connected := time.Since(started).Milliseconds()
 	defer c.Close()
-	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	stop := context.AfterFunc(probeCtx, func() { _ = c.Close() })
 	defer stop()
-	deadline, _ := ctx.Deadline()
+	deadline, _ := probeCtx.Deadline()
 	_ = c.SetDeadline(deadline)
 	link := tls.Client(c, &tls.Config{ServerName: target, RootCAs: ca.GetCertPool(), MinVersion: tls.VersionTLS12})
-	if e = link.HandshakeContext(ctx); e != nil {
+	if e = link.HandshakeContext(probeCtx); e != nil {
 		return nil, fmt.Errorf("经节点访问 %s · %w", target, transportError(e, "TLS 握手失败，请检查出口连通性"))
 	}
-	if _, e = io.WriteString(link, "GET "+path+" HTTP/1.1\r\nHost: "+target+"\r\nConnection: close\r\n\r\n"); e != nil {
+	request := "GET " + path + " HTTP/1.1\r\nHost: " + target + "\r\n"
+	closeRequest := request + "Connection: close\r\n\r\n"
+	firstRequest := closeRequest
+	if options.unifiedDelay {
+		firstRequest = request + "\r\n"
+	}
+	if _, e = io.WriteString(link, firstRequest); e != nil {
 		return nil, errors.New("测试请求未发送成功")
 	}
-	var prefix [13]byte
-	if _, e = io.ReadFull(link, prefix[:]); e != nil || !strings.HasPrefix(string(prefix[:]), "HTTP/1.1 204 ") {
-		return nil, errors.New("测试站点未返回 204，请尝试其他节点")
+	invalidResponse := errors.New("测试站点未返回 204，请尝试其他节点")
+	timings := func() map[string]int64 {
+		first := time.Since(started).Milliseconds()
+		return map[string]int64{"ConnectMillis": connected, "FirstMillis": first, "Millis": first, "IPVersion": int64(observed.Load())}
 	}
-	return map[string]int64{"ConnectMillis": connected, "Millis": time.Since(started).Milliseconds(), "IPVersion": int64(observed.Load())}, nil
+	if !options.unifiedDelay {
+		var prefix [13]byte
+		if _, e = io.ReadFull(link, prefix[:]); e != nil || !strings.HasPrefix(string(prefix[:]), "HTTP/1.1 204 ") {
+			return nil, invalidResponse
+		}
+		return timings(), nil
+	}
+
+	const maxHeaderBytes = 32 << 10
+	limit := &io.LimitedReader{R: link, N: maxHeaderBytes}
+	reader := bufio.NewReader(limit)
+	first, e := http.ReadResponse(reader, nil)
+	if e != nil || first.ProtoMajor != 1 || first.StatusCode != http.StatusNoContent {
+		return nil, invalidResponse
+	}
+	result = timings()
+	// A 204 has no body. Refuse reuse if the server signals a body or has
+	// already sent extra bytes before the next request.
+	if !first.Close && len(first.TransferEncoding) == 0 &&
+		(first.Header.Get("Content-Length") == "" || first.Header.Get("Content-Length") == "0") &&
+		reader.Buffered() == 0 {
+		limit.N = maxHeaderBytes
+		warmStarted := time.Now()
+		if _, e = io.WriteString(link, closeRequest); e == nil {
+			warm, e := http.ReadResponse(reader, nil)
+			if e == nil && warm.ProtoMajor == 1 && warm.StatusCode == http.StatusNoContent {
+				ms := time.Since(warmStarted).Milliseconds()
+				result["Millis"], result["UnifiedMillis"] = ms, ms
+				return result, nil
+			}
+		}
+	}
+	result["UnifiedFallback"] = 1
+	return result, nil
 }
 
 type node = map[string]any
@@ -82,7 +132,11 @@ type catalog struct {
 	Skipped        int
 	Notes          map[string]int `json:",omitempty"`
 }
-type probeFamily struct{}
+type probeOptionsKey struct{}
+type probeOptions struct {
+	family       string
+	unifiedDelay bool
+}
 type serverDialer struct {
 	packets  *packetSet
 	observed *atomic.Int32

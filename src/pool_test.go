@@ -289,15 +289,20 @@ func TestPoolProbeSiteAnomalyAndAllFail(t *testing.T) {
 	var primaryFail, crossOK atomic.Bool
 	primaryFail.Store(true)
 	crossOK.Store(true)
-	a.monitorProbe = func(_ context.Context, _ node) (map[string]int64, error) {
+	a.monitorProbe = func(ctx context.Context, _ node) (map[string]int64, error) {
+		if options, _ := ctx.Value(probeOptionsKey{}).(probeOptions); !options.unifiedDelay {
+			t.Error("candidate probe did not receive the saved probe mode")
+		}
 		if primaryFail.Load() {
 			return nil, errors.New("测试站点未返回 204，请尝试其他节点")
 		}
-		return map[string]int64{"Millis": 55}, nil
+		return map[string]int64{"Millis": 55, "FirstMillis": 120, "UnifiedMillis": 55}, nil
 	}
-	a.crossProbe = func(_ context.Context, _ node) (map[string]int64, error) {
+	var requests atomic.Int32
+	cross := countingProbe(t, &requests)
+	a.crossProbe = func(ctx context.Context, n node) (map[string]int64, error) {
 		if crossOK.Load() {
-			return map[string]int64{"Millis": 40}, nil
+			return cross(ctx, n)
 		}
 		return nil, errors.New("连接节点 · 连接超时")
 	}
@@ -307,7 +312,7 @@ func TestPoolProbeSiteAnomalyAndAllFail(t *testing.T) {
 
 	st := a.saved
 	st.Policy.Enabled = true
-	st.Plan = plan{Auto: "fastest", Minutes: 3, Pool: &autoPool{Mode: "source", Source: id}}
+	st.Plan = plan{Auto: "fastest", Minutes: 3, Pool: &autoPool{Mode: "source", Source: id}, UnifiedDelay: true}
 	live, err := a.build(st)
 	if err != nil {
 		t.Fatal(err)
@@ -322,6 +327,9 @@ func TestPoolProbeSiteAnomalyAndAllFail(t *testing.T) {
 	snap := pr.snapshot(a.saved)
 	if snap.Current != p1 || snap.Cooling != 0 || !strings.Contains(snap.State, "检测站点异常") {
 		t.Fatalf("unexpected site-anomaly state: %+v", snap)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Errorf("cross-check sent %d HTTPS requests, want 1", got)
 	}
 
 	// Both primary and secondary fail -> keep current exit, never switch to direct.
@@ -338,6 +346,12 @@ func TestPoolProbeSiteAnomalyAndAllFail(t *testing.T) {
 	snap = pr.snapshot(a.saved)
 	if snap.Alive == 0 {
 		t.Fatalf("expected recovery after probe site restored, got %+v", snap)
+	}
+	if snap.CurrentMS != 55 || !snap.UnifiedDelay {
+		t.Fatalf("ranking must use the selected unified metric, got %+v", snap)
+	}
+	if got := api(t, a, "/pool", nil, 200); got["UnifiedDelay"] != true {
+		t.Fatal("ranking response omitted the measurement mode", got)
 	}
 }
 

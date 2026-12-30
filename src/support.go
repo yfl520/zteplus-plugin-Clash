@@ -121,6 +121,7 @@ func (a *app) support() section {
 		"设备规则数":            len(s.Plan.Devices),
 		"应用策略数":            len(s.Plan.Groups),
 		"自动选择":             auto,
+		"统一延迟":             s.Plan.UnifiedDelay,
 		"默认出口":             choice,
 		"Telegram IP 代理开关": !s.Policy.DirectTelegram,
 	}
@@ -228,7 +229,7 @@ func (a *app) support() section {
 		check = section{"检测时间": time.Unix(last.At, 0).UTC().Format(time.RFC3339), "上游 DNS": last.DNS, "默认出口": last.Exit}
 		if last.Exit == "HTTPS 204" {
 			check["取得连接毫秒"] = last.ConnectMS
-			check["总耗时毫秒"] = last.TotalMS
+			check["首次 HTTPS 204 总耗时毫秒"] = last.TotalMS
 			if last.IPVersion == 4 || last.IPVersion == 6 {
 				check["节点地址族"] = "IPv" + strconv.FormatInt(last.IPVersion, 10)
 			}

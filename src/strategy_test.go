@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -61,6 +62,86 @@ func TestPlanRoundtripAndPrecedence(t *testing.T) {
 	if len(b.saved.Favorites) != 0 {
 		t.Fatal("orphan favorites")
 	}
+}
+
+func TestUnifiedDelaySavedProbes(t *testing.T) {
+	a := fixture(t)
+	defer a.shutdown()
+	id := addList(t, a, "main", sample)
+	a.dial.resolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		return nil, context.DeadlineExceeded
+	}}
+	a.monitorProbe = func(ctx context.Context, _ node) (map[string]int64, error) {
+		options, _ := ctx.Value(probeOptionsKey{}).(probeOptions)
+		if options.unifiedDelay {
+			return map[string]int64{"FirstMillis": 78, "Millis": 12, "UnifiedMillis": 12}, nil
+		}
+		return map[string]int64{"FirstMillis": 78, "Millis": 78}, nil
+	}
+	checkProbe := func(a *app, req request, want float64) {
+		t.Helper()
+		if got := api(t, a, "/probe", req, 200)["Millis"]; got != want {
+			t.Fatalf("probe ranked at %v, want %v", got, want)
+		}
+	}
+	checkSupport := func(a *app, want bool) {
+		t.Helper()
+		if got := api(t, a, "/support", nil, 200)["策略"].(section)["统一延迟"]; got != want {
+			t.Fatalf("report unified delay = %v, want %v", got, want)
+		}
+	}
+	req := request{Source: id, Policy: policy{Choice: "test-one"}, Plan: &plan{UnifiedDelay: true}}
+	checkProbe(a, req, 78)
+	api(t, a, "/plan", request{Plan: &plan{UnifiedDelay: true}}, 200)
+	b := newApp(a.upstream, a.file)
+	defer b.shutdown()
+	b.load()
+	b.monitorProbe, b.dial.resolver = a.monitorProbe, a.dial.resolver
+	if saved := api(t, b, "/status", nil, 200)["Plan"].(map[string]any); saved["UnifiedDelay"] != true {
+		t.Fatal("probe mode did not survive reload", saved)
+	}
+	req.Plan = &plan{}
+	checkProbe(b, req, 12)
+	checkSupport(b, true)
+	draft := api(t, b, "/preview", request{YAML: sample}, 200)
+	checkProbe(b, request{Ticket: draft["Ticket"].(string), Plan: &plan{}, Policy: req.Policy}, 12)
+	if diagnosis := api(t, b, "/diagnose", request{}, 200); diagnosis["Millis"] != float64(78) {
+		t.Fatal("diagnostic total must remain the first request", diagnosis)
+	}
+
+	probe := b.monitorProbe
+	var requests atomic.Int32
+	b.monitorProbe = countingProbe(t, &requests)
+	api(t, b, "/probe", req, 200)
+	if got := requests.Swap(0); got != 2 {
+		t.Fatalf("unified manual probe sent %d HTTPS requests, want 2", got)
+	}
+	api(t, b, "/diagnose", request{}, 200)
+	if got := requests.Load(); got != 1 {
+		t.Errorf("diagnosis sent %d HTTPS requests, want 1", got)
+	}
+
+	started, release := make(chan struct{}), make(chan struct{}, 1)
+	defer func() { release <- struct{}{} }()
+	b.monitorProbe = func(ctx context.Context, n node) (map[string]int64, error) {
+		close(started)
+		<-release
+		return probe(ctx, n)
+	}
+	stale := make(chan error, 1)
+	go func() {
+		_, err := b.networkAction(context.Background(), "/probe", req)
+		stale <- err
+	}()
+	<-started
+	api(t, b, "/plan", request{Plan: &plan{}}, 200)
+	release <- struct{}{}
+	if err := <-stale; err == nil || err.Error() != "测试方式已更新，请重新测试" {
+		t.Fatalf("expected a mode change error for an in-flight probe, got %v", err)
+	}
+	b.monitorProbe = probe
+	checkProbe(b, req, 78)
+	checkSupport(b, false)
 }
 
 func TestSwitchSelection(t *testing.T) {
@@ -145,15 +226,18 @@ func TestWatchActivationAndPause(t *testing.T) {
 	called := make(chan string, 4)
 	canceled := make(chan struct{})
 	a.monitorProbe = func(ctx context.Context, n node) (map[string]int64, error) {
+		if options, _ := ctx.Value(probeOptionsKey{}).(probeOptions); !options.unifiedDelay {
+			t.Error("watch did not receive the saved probe mode")
+		}
 		name := n["name"].(string)
 		called <- name
 		if name == "test-one" {
 			return nil, context.DeadlineExceeded
 		}
 		context.AfterFunc(ctx, func() { close(canceled) })
-		return map[string]int64{"Millis": 55}, nil
+		return map[string]int64{"Millis": 55, "UnifiedMillis": 55, "FirstMillis": 120}, nil
 	}
-	p := plan{Auto: "fallback", Backup: pick{id, "standby"}}
+	p := plan{Auto: "fallback", Backup: pick{id, "standby"}, UnifiedDelay: true}
 	api(t, a, "/plan", request{Plan: &p}, 200)
 	if a.health() != nil || len(called) != 0 {
 		t.Fatal("probe ran while paused")

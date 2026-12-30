@@ -93,9 +93,9 @@ let state,
   stop = false;
 let matched = [],
   nodes = [],
-  observed = new Map(), connected = new Map(),
   filtered = [],
-  latencies = new Map(), failures = new Map();
+  probeResults = new Map(), failures = new Map(),
+  probeModeRevision = 0;
 const active = () => nodes.find((n) => n.current);
 const key = (n) =>
   JSON.stringify([
@@ -368,7 +368,7 @@ function renderState() {
   const n = active();
   renderExtras();
   const currentKeys = new Set(nodes.map(key));
-  for (const cache of [latencies, observed, connected, failures])
+  for (const cache of [probeResults, failures])
     for (const k of cache.keys()) if (!currentKeys.has(k)) cache.delete(k);
   renderManual();
   const manual = state.Manual.Enabled, running = manual || p.Enabled;
@@ -418,6 +418,14 @@ async function refresh() {
   const next = await api("status");
   if (sequence !== refreshSequence) return;
   if (state && state.Serial !== next.Serial) hideChecks();
+  if (state && !!state.Plan.UnifiedDelay !== !!next.Plan.UnifiedDelay) {
+    if (batch) stop = true;
+    probeModeRevision++;
+    probeResults.clear();
+    failures.clear();
+    $("poolRankPanel").hidden = true;
+    if ($("trial")) set("trial", "");
+  }
   state = next;
   renderState();
 }
@@ -443,7 +451,7 @@ async function write(path, data, msg, fromRules = false) {
   await api(path, data);
   if (path === "pin") {
     const node = nodes.find(n => n.src.ID === data.Source && n.Name === data.Policy.Choice);
-    if (node) for (const cache of [latencies, observed, connected, failures]) cache.delete(key(node));
+    if (node) for (const cache of [probeResults, failures]) cache.delete(key(node));
   }
   if (fromRules) { dirty = false; set("ruleImportResult", ""); }
   if (draft) closeImport();
@@ -476,10 +484,22 @@ $("toggle").onclick = async () => {
     $("toggle").disabled = !state.Policy.Enabled && !active();
   }
 };
+const probeMetric = (unified) => unified ? "优先使用统一延迟（失败时使用首次耗时）" : "首次 HTTPS 204 总耗时";
+function probeLabel(r, labelFirst = false) {
+  if (Number.isFinite(r.UnifiedMillis)) return "统一延迟 " + r.UnifiedMillis + " ms";
+  const prefix = r.UnifiedFallback ? "已回退至首次 HTTPS 204 " : labelFirst ? "首次 HTTPS 204 " : "";
+  return prefix + r.Millis + " ms";
+}
+function probeDetails(r) {
+  const parts = [];
+  if (Number.isFinite(r?.ConnectMillis)) parts.push("取得出站连接 " + r.ConnectMillis + " ms");
+  if (Number.isFinite(r?.UnifiedMillis)) parts.push("首次 HTTPS 204 " + r.FirstMillis + " ms");
+  return parts.join(" · ");
+}
 function result(n) {
-  const value = latencies.get(key(n));
-  const v = observed.get(key(n));
-  return typeof value === "number" ? value + " ms" + (v ? " · IPv" + v : "") : value || "尚未测试";
+  const r = probeResults.get(key(n));
+  if (Number.isFinite(r?.Millis)) return probeLabel(r) + (r.IPVersion ? " · IPv" + r.IPVersion : "");
+  return r || "尚未测试";
 }
 let index = 0;
 const pageSize = 12;
@@ -494,10 +514,7 @@ function renderList() {
       (!$("starsOnly").checked || n.starred) &&
       [n.Name, n.Kind, n.src.Title].some((v) => v.toLowerCase().includes(q)),
   );
-  const score = (n) =>
-    typeof latencies.get(key(n)) === "number"
-      ? latencies.get(key(n))
-      : Infinity;
+  const score = (n) => probeResults.get(key(n))?.Millis ?? Infinity;
   if ($("sort").value === "latency")
     filtered.sort((a, b) => score(a) - score(b));
   if ($("sort").value === "name")
@@ -515,8 +532,10 @@ function renderList() {
   $("list").innerHTML =
     filtered
       .map(
-        (n, i) =>
-          '<article class="card nodeCard ' +
+        (n, i) => {
+          const r = probeResults.get(key(n));
+          const details = probeDetails(r);
+          return '<article class="card nodeCard ' +
           (n.current ? "selected" : "") +
           '"><div class="row between"><b>' +
           esc(n.Name) +
@@ -541,7 +560,7 @@ function renderList() {
           esc(n.src.Title) +
           "</small></div>" +
           (n.TLS ? '<div class="row between wrap"><small>' + esc(n.TLS) + ' · ' + esc(n.TLSName) + '</small><button class="text" data-pin="' + i + '">证书设置</button></div>' : "") +
-          (connected.has(key(n)) ? '<small>取得出站连接 ' + esc(connected.get(key(n))) + ' ms · 下方为 HTTPS 204 总耗时</small>' : "") +
+          (details ? "<small>" + esc(details) + "</small>" : "") +
           (n.VerifyRequired && !n.Insecure ? '<small class="amber">该节点要求跳过校验，岚路仍会验证证书</small>' : "") +
           (failures.has(key(n)) ? '<small class="hint amber probeError">' + esc(failures.get(key(n))) + "</small>" : "") +
           '<div class="row between"><span class="tiny ' +
@@ -554,7 +573,8 @@ function renderList() {
           i +
           '" ' +
           (n.current ? "disabled" : "") +
-          ">选用</button></div></div></article>",
+          ">选用</button></div></div></article>";
+        },
       )
       .join("") || '<div class="card empty">没有匹配的节点</div>';
 }
@@ -571,31 +591,48 @@ for (const id of ["search", "filter", "sort", "starsOnly", "region", "familyFilt
     index = 0;
     renderList();
   };
+async function handleProbeChange(error, probeKey) {
+  // The host SDK exposes only the plugin's error message.
+  if (error.message !== "配置有更新，请刷新后再操作" && error.message !== "测试方式已更新，请重新测试") return;
+  if (batch) stop = true;
+  if (probeKey) probeResults.delete(probeKey);
+  else if ($("trial")) set("trial", "");
+  renderList();
+  renderHealth();
+  try {
+    await refresh();
+  } catch {
+    throw Error("配置已更新，请刷新页面后重新测试");
+  }
+  throw Error(probeKey ? "配置已更新，请重新测试" : "配置已更新，请重新预览后测试");
+}
 async function test(n) {
+  const revision = probeModeRevision;
+  const probeKey = key(n);
   const show = (value) => {
-    latencies.set(key(n), value);
-    if (n === actual()) set("latency", result(n));
+    probeResults.set(probeKey, value);
+    const selected = actual();
+    if (selected && probeKey === key(selected)) set("latency", result(n));
     renderList();
   };
-  connected.delete(key(n));
-  failures.delete(key(n));
+  failures.delete(probeKey);
   show("测试中…");
   try {
     const r = await api("probe", {
       Source: n.src.ID,
       Policy: { Choice: n.Name },
     });
-    if (Number.isFinite(r.ConnectMillis)) connected.set(key(n), r.ConnectMillis);
-    observed.set(key(n), r.IPVersion);
-    show(r.Millis);
+    if (revision === probeModeRevision) show(r);
   } catch (e) {
+    await handleProbeChange(e, probeKey);
+    if (revision !== probeModeRevision) return;
     if (e.name !== "AbortError") {
       let message = e.message || "节点测试未完成";
       if (!n.Insecure && n.CanSetName && message.startsWith("连接节点 · TLS 证书与域名不匹配"))
         message += "。若服务商确认校验名称与 SNI 不同，可在「证书设置」填写已核实的名称，或核实风险后在「订阅 → 设置」仅对此来源允许跳过节点证书校验。";
       else if (!n.Insecure && message.startsWith("连接节点 · TLS 证书链不受信任"))
         message += "。若确认服务商使用自签证书，可在核实风险后前往「订阅 → 设置」仅对此来源允许跳过节点证书校验。";
-      failures.set(key(n), message);
+      failures.set(probeKey, message);
     }
     show(e.name === "AbortError" ? "已取消" : "测试失败");
     if (!batch) throw e;
@@ -855,11 +892,15 @@ async function preview(data) {
   $("tryNode").onclick = () =>
     task(async () => {
       const name = choice.value;
+      const revision = probeModeRevision;
       set("trial", "测试中…");
       try {
         const r = await api("probe", payload());
-        if (choice.value === name) set("trial", (Number.isFinite(r.ConnectMillis) ? "取得出站连接 " + r.ConnectMillis + " ms · " : "") + "HTTPS 204 总计 " + r.Millis + " ms");
+        if (revision === probeModeRevision && choice.value === name)
+          set("trial", [probeDetails(r), probeLabel(r, true)].filter(Boolean).join(" · "));
       } catch (e) {
+        await handleProbeChange(e);
+        if (revision !== probeModeRevision) return;
         if (choice.value === name) set("trial", e.name === "AbortError" ? "已取消" : e.message || "测试失败");
         throw e;
       }
@@ -1145,7 +1186,8 @@ function guess(name) {
   return areas.find(([, r]) => r.test(name))?.[0] || "其他";
 }
 function tone(n) {
-  const x = latencies.get(key(n));
+  const cached = probeResults.get(key(n));
+  const x = typeof cached === "string" ? cached : cached?.Millis;
   return typeof x === "number"
     ? x < 150
       ? "fast"
@@ -1350,7 +1392,7 @@ function renderHealth() {
       "候选 " + total + " · 已测 " + tested + " · 近期可用 " + alive,
     );
     const noteParts = [];
-    if (h?.PrimaryMS >= 0) noteParts.push("当前出口 " + h.PrimaryMS + " ms");
+    if (h?.PrimaryMS >= 0) noteParts.push("当前出口 " + h.PrimaryMS + " ms · " + probeMetric(state.Plan.UnifiedDelay));
     if (h?.LastSwitchAt && h?.LastSwitchReason)
       noteParts.push("最近切换 " + date(h.LastSwitchAt) + "（" + h.LastSwitchReason + "）");
     else if (running && h && !h.InitialDone && total > 1)
@@ -1379,6 +1421,8 @@ function renderHealth() {
           timing(h.PrimaryMS) +
           "　备 " +
           timing(h.BackupMS) +
+          " · " +
+          probeMetric(state.Plan.UnifiedDelay) +
           "　·　" +
           date(h.Checked)
         : "等待首次检测";
@@ -1436,7 +1480,9 @@ function renderRisk() {
   el.hidden = false;
 }
 async function loadPoolRank() {
+  const revision = probeModeRevision;
   const data = await api("pool");
+  if (revision !== probeModeRevision) return;
   if (!data.Active) {
     $("poolRankPanel").hidden = true;
     return;
@@ -1453,7 +1499,8 @@ async function loadPoolRank() {
       " · 近期可用 " +
       data.Alive +
       (data.Cooling ? " · 冷却 " + data.Cooling : "") +
-      (data.Checked ? "　·　最近检测 " + date(data.Checked) : ""),
+      (data.Checked ? "　·　最近检测 " + date(data.Checked) : "") +
+      "　·　" + probeMetric(data.UnifiedDelay),
   );
   const statusMap = {
     current: ["当前", "blue"],
@@ -1582,6 +1629,7 @@ function resetPlan() {
   for (const [ip, v] of Object.entries(p.Devices)) addDevice(ip, v);
   $("autoMode").value = p.Auto;
   $("minutes").value = p.Minutes || 3;
+  $("unifiedDelay").checked = !!p.UnifiedDelay;
   $("poolScope").value = p.Auto === "fastest" && p.Pool ? p.Pool.Mode : "two";
   $("poolSource").replaceChildren(
     ...state.Sources.map((s) => new Option(s.Title + "（" + s.Nodes.length + "）", s.ID)),
@@ -1747,7 +1795,7 @@ $("savePlan").onclick = () =>
   task(async () => {
     if (basePlan !== JSON.stringify(state.Plan))
       throw Error("策略已在其他页面更新，请点击还原后重新编辑");
-    const p = { Auto: $("autoMode").value, Minutes: Number($("minutes").value), Groups: {}, Devices: {} };
+    const p = { Auto: $("autoMode").value, Minutes: Number($("minutes").value), UnifiedDelay: $("unifiedDelay").checked, Groups: {}, Devices: {} };
     if ($("manualExit").value) p.ManualExit = JSON.parse($("manualExit").value);
     let Start;
     if (p.Auto === "fastest" && $("poolScope").value !== "two") {
@@ -1828,8 +1876,8 @@ function runCheck(el) {
           "<span>" +
           esc(c.Detail) +
           "</span>" +
-          (c.Title === "默认出口" && r.Millis
-            ? tag(r.Millis + " ms", "teal")
+          (c.Title === "默认出口" && c.State === "ok" && Number.isFinite(r.Millis)
+            ? tag("首次 HTTPS 204 " + r.Millis + " ms", "teal")
             : "") +
           "</div>",
       ).join("");

@@ -18,13 +18,14 @@ import (
 // A display name is unique only within its subscription.
 type pick struct{ Source, Name string }
 type plan struct {
-	Groups     map[string]pick
-	Devices    map[string]pick
-	Auto       string
-	Minutes    int
-	Backup     pick
-	ManualExit pick
-	Pool       *autoPool `json:",omitempty"`
+	Groups       map[string]pick
+	Devices      map[string]pick
+	Auto         string
+	Minutes      int
+	Backup       pick
+	ManualExit   pick
+	Pool         *autoPool `json:",omitempty"`
+	UnifiedDelay bool      `json:",omitempty"`
 }
 type category struct{ ID, Title, Domains string }
 
@@ -394,7 +395,14 @@ func decide(mode string, main, backup pick, old pick, x, y int64) health {
 }
 func (s settings) probeContext(ctx context.Context, p pick) context.Context {
 	src, _ := s.find(p.Source)
-	return context.WithValue(ctx, probeFamily{}, src.Options.Family)
+	return s.Plan.probeContext(ctx, src.Options.Family)
+}
+func (s settings) familyContext(ctx context.Context, p pick) context.Context {
+	src, _ := s.find(p.Source)
+	return (plan{}).probeContext(ctx, src.Options.Family)
+}
+func (p plan) probeContext(ctx context.Context, family string) context.Context {
+	return context.WithValue(ctx, probeOptionsKey{}, probeOptions{family: family, unifiedDelay: p.UnifiedDelay})
 }
 func (a *app) watch(ctx context.Context, e *engine, s settings) {
 	if e.plan.isPool() && e.pool != nil {
